@@ -6,7 +6,7 @@ import { recordWeekly, readWeekly } from '../lib/buckets.js';
 
 // "Down" means we have NOT heard from a site by ANY means — neither its outbound
 // heartbeat nor a successful inbound ping — for DOWN_AFTER_MS. A failed ping on
-// its own never marks a site down: pinging dozens of sites from a 10s serverless
+// its own never marks a site down: pinging dozens of sites from a serverless
 // function (and from a datacenter IP that WAFs may block) is inherently flaky, so
 // the ping is only ever a POSITIVE signal that refreshes freshness. This makes
 // false downs essentially impossible while still catching genuinely dead sites.
@@ -14,7 +14,9 @@ const DOWN_AFTER_MS = 45 * 60 * 1000;      // no contact (heartbeat or good ping
 const FRESH_WRITE_MS = 30 * 60 * 1000;     // on a good ping, only re-write last_seen if older than this
 const RECOVER_NOTIFY_MS = 15 * 60 * 1000;  // only alert "recovered" if it was actually down this long
 const ALERT_CLAIM_TTL_S = 30 * 60;         // one alert per site per event per 30 min, across overlapping runs
-const PING_TIMEOUT_MS = 4000;              // short + best-effort; aborted pings are harmless
+const PING_TIMEOUT_MS = 12000;             // uncached WordPress on a busy VPS can take several seconds
+const PING_CONCURRENCY = 6;                // never render more than a handful of sites at once
+const PING_IF_QUIET_MS = 25 * 60 * 1000;   // only ping a site whose heartbeat is older than this
 const SSL_INTERVAL_MS = 12 * 60 * 60 * 1000; // re-check a site's TLS cert at most every 12h
 const SSL_MAX_PER_RUN = 20;                  // cap cert checks per run so the function stays fast
 const SSL_ALERT_DAYS = 14;                   // alert once when a cert drops under this
@@ -27,7 +29,7 @@ export default async function handler(req, res) {
 
   const now = Date.now();
   const recs = (await kvMGet(hosts.map(h => `site:${h}`))).filter(Boolean);
-  const reachables = await Promise.all(recs.map(r => ping(r.site_url)));
+  const reachables = await pingWhereNeeded(recs, now);
 
   // SSL: check a bounded number of sites whose cert hasn't been checked in 12h.
   const sslDue = recs.filter(r => !r.ssl_checked || (now - r.ssl_checked) >= SSL_INTERVAL_MS).slice(0, SSL_MAX_PER_RUN);
@@ -318,6 +320,36 @@ async function recover(rec, recovered, why, downMs, announce) {
  * for uptime, not crawling strangers, and the alternative is an alert channel
  * that cries wolf.
  */
+/*
+ * Ping only the sites that need a second opinion, a few at a time.
+ *
+ * This used to ping every site at once with a 4s timeout. ~80 of them share
+ * VPS1, so each run fired ~80 uncached WordPress renders at the same instant,
+ * drove the load to ~20 on 12 cores and made each page take 12-20s. Every ping
+ * timed out, so for VPS1 the "direct check" never succeeded and "down" rested
+ * on heartbeats alone (measured 3 Dec 2026: SFC flapped for a day that way).
+ *
+ * A site with a fresh heartbeat needs no ping at all; that skips most of the
+ * fleet. The rest go through a small pool with a timeout a busy server can meet.
+ * Returns null for sites not pinged, which the caller treats like a failed ping:
+ * the heartbeat freshness decides.
+ */
+async function pingWhereNeeded(recs, now) {
+  const out = new Array(recs.length).fill(null);
+  const due = recs
+    .map((r, i) => i)
+    .filter(i => !recs[i].last_heartbeat || (now - recs[i].last_heartbeat) >= PING_IF_QUIET_MS || recs[i].status === 'down');
+  let next = 0;
+  const worker = async () => {
+    while (next < due.length) {
+      const i = due[next++];
+      out[i] = await ping(recs[i].site_url);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(PING_CONCURRENCY, due.length) }, worker));
+  return out;
+}
+
 const PING_UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36';
 

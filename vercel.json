@@ -1,4 +1,7 @@
 {
+  "functions": {
+    "api/monitor.js": { "maxDuration": 300 }
+  },
   "crons": [
     { "path": "/api/monitor", "schedule": "*/10 * * * *" }
   ]

@@ -40,16 +40,14 @@ export default async function handler(req, res) {
   }
 
   /*
-   * Sites we no longer host do not go to the channel at all, whatever the
-   * severity. We cannot act on them, and the plugin stays installed after a
-   * handover because the build depends on it, so without this they alert forever.
-   * They are still tallied, and the weekly digest reports them under a heading
-   * that says plainly that they are not ours.
+   * Sites we do not host are not monitored at all (Dec 2026): their events are
+   * neither posted nor tallied. The plugin stays installed after a handover
+   * because the build depends on it, so without this they would alert forever.
+   * `monitored: false` tells the plugin (3.57.0+) to stop sending.
    */
   const hosting = hostingCheck(await kvGet('on_server_hosts').catch(() => null));
   if (hosting.isExternal(hostOf(site_url))) {
-    await recordWeekly('external', action, site_name || hostOf(site_url)).catch(() => { /* never fail the site's request */ });
-    return res.status(200).json({ ok: true, logged: action, posted: false, reason: 'not hosted by us' });
+    return res.status(200).json({ ok: true, logged: action, posted: false, monitored: false, reason: 'not hosted by TFM' });
   }
 
   if (process.env.ALLOWED_DOMAINS) {

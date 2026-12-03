@@ -1,6 +1,6 @@
-import { kvGet, kvSet, kvSAdd, kvConfigured, kvClaim } from '../lib/kv.js';
+import { kvGet, kvSet, kvSAdd, kvConfigured, kvClaim, kvDel, kvSRem } from '../lib/kv.js';
 import { postAlert, hostOf } from '../lib/clickup.js';
-import { ignoreReason } from '../lib/hosts.js';
+import { ignoreReason, hostingCheck } from '../lib/hosts.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -25,6 +25,21 @@ export default async function handler(req, res) {
   }
 
   const host = hostOf(site_url);
+
+  /*
+   * Only sites we host are monitored (Dec 2026). Handed-off sites keep the TFM
+   * plugin because the build depends on it, so they keep heartbeating; we answer
+   * "not monitored" and keep nothing. Any record left from before is removed.
+   * The plugin (3.57.0+) reads this reply and stops heartbeating, re-checking
+   * weekly so a site that moves onto our servers turns itself back on.
+   * Fails open: with no host list, hostingCheck treats every site as ours.
+   */
+  const hosting = hostingCheck(await kvGet('on_server_hosts').catch(() => null));
+  if (hosting.isExternal(host)) {
+    await Promise.all([kvDel(`site:${host}`), kvSRem('sites', host)]).catch(() => { /* best effort */ });
+    return res.status(200).json({ ok: true, monitored: false, reason: 'not hosted by TFM' });
+  }
+
   const now = Date.now();
   const prev = await kvGet(`site:${host}`);
   const cs = custom_scripts && typeof custom_scripts === 'object' ? custom_scripts : {};

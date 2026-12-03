@@ -1,8 +1,8 @@
 import tls from 'node:tls';
-import { kvGet, kvMGet, kvSet, kvSMembers, kvConfigured, kvClaim } from '../lib/kv.js';
+import { kvGet, kvMGet, kvSet, kvSMembers, kvConfigured, kvClaim, kvDel, kvSRem } from '../lib/kv.js';
 import { postAlert, hostOf } from '../lib/clickup.js';
 import { ignoreReason, hostingCheck } from '../lib/hosts.js';
-import { recordWeekly, readWeekly } from '../lib/buckets.js';
+import { readWeekly } from '../lib/buckets.js';
 
 // "Down" means we have NOT heard from a site by ANY means — neither its outbound
 // heartbeat nor a successful inbound ping — for DOWN_AFTER_MS. A failed ping on
@@ -28,7 +28,16 @@ export default async function handler(req, res) {
   if (!hosts.length) return res.status(200).json({ ok: true, checked: 0, alerted: [], recovered: [] });
 
   const now = Date.now();
-  const recs = (await kvMGet(hosts.map(h => `site:${h}`))).filter(Boolean);
+  /*
+   * Only sites we host are monitored (Dec 2026). A record for a site that is no
+   * longer on either of our servers is removed rather than skipped, so it leaves
+   * the dashboard too. Fails open: with no host list, every site counts as ours.
+   */
+  const hosting = hostingCheck(await kvGet('on_server_hosts').catch(() => null));
+  const allRecs = (await kvMGet(hosts.map(h => `site:${h}`))).filter(Boolean);
+  const dropped = allRecs.filter(r => hosting.isExternal(r.host)).map(r => r.host);
+  await Promise.all(dropped.map(h => Promise.all([kvDel(`site:${h}`), kvSRem('sites', h)]).catch(() => { /* retried next run */ })));
+  const recs = allRecs.filter(r => !hosting.isExternal(r.host));
   const reachables = await pingWhereNeeded(recs, now);
 
   // SSL: check a bounded number of sites whose cert hasn't been checked in 12h.
@@ -36,21 +45,7 @@ export default async function handler(req, res) {
   const sslResults = new Map();
   await Promise.all(sslDue.map(async (r) => { sslResults.set(r.host, await certDaysLeft(hostOf(r.site_url))); }));
 
-  /*
-   * Sites we do not host still report to us - the TFM plugin stays installed
-   * after a handover because the build depends on it - but the channel is for
-   * sites we can act on. Their events are tallied for the weekly digest instead,
-   * under a heading that says we do not host them. Fails safe: an empty host
-   * list means "cannot tell", and everything alerts as before.
-   */
-  const hosting = hostingCheck(await kvGet('on_server_hosts').catch(() => null));
-  const announce = async (rec, kind, payload) => {
-    if (hosting.isExternal(rec.host)) {
-      await recordWeekly('external', kind, rec.site_name || rec.host).catch(() => { /* non-fatal */ });
-      return;
-    }
-    return postAlert(payload);
-  };
+  const announce = async (rec, kind, payload) => postAlert(payload);
 
   const alerted = [], recovered = [], skippedHosts = [];
   await Promise.all(recs.map(async (rec, i) => {
@@ -129,7 +124,7 @@ export default async function handler(req, res) {
   }));
 
   const digested = await maybeDigestAndSnapshot(recs, now);
-  return res.status(200).json({ ok: true, checked: recs.length - skippedHosts.length, alerted, recovered, skipped: skippedHosts, ssl_checked: sslDue.length, digested });
+  return res.status(200).json({ ok: true, checked: recs.length - skippedHosts.length, alerted, recovered, skipped: skippedHosts, dropped_not_hosted: dropped, ssl_checked: sslDue.length, digested });
 }
 
 /**
@@ -188,32 +183,6 @@ async function quietSummary(now) {
   return `\n\n**Routine changes this week** (logged, not alerted) — across ${Object.keys(sites).length} site(s)\n` + lines.join('\n');
 }
 
-/**
- * Events from sites we do not host, as its own clearly labelled digest section.
- *
- * These never reach the channel. Handed-off sites keep the TFM plugin installed
- * because too much of the build depends on it, so they report to us indefinitely;
- * PowerLift was still posting "User Deleted" alerts long after moving to its own
- * host. They are listed per site rather than per action, because the useful
- * question about a site we do not host is "is this still reporting, and should it
- * be?" rather than what happened on it.
- */
-async function externalSummary(now) {
-  const { actions, sites, found } = await readWeekly('external', 2, now);
-  if (!found || !Object.keys(sites).length) return '';
-  const bySite = Object.entries(sites)
-    .sort((a, b) => b[1] - a[1])
-    .map(([site, n]) => `- ${site} — ${n} event(s)`);
-  const kinds = Object.entries(actions)
-    .sort((a, b) => b[1] - a[1])
-    .map(([a, n]) => `${n} ${labelFor(a)}`)
-    .join(', ');
-  return `\n\n**Sites we do not host** (not alerted — we cannot action these)\n`
-    + bySite.join('\n')
-    + (kinds ? `\n\n_${kinds}_` : '')
-    + `\n\nThese still run the TFM plugin and report to us. Worth reviewing whether that should continue.`;
-}
-
 // Aggregate fleet health for the daily snapshot and the weekly digest.
 function aggregate(recs, now) {
   const STALE = 45 * 60 * 1000;
@@ -256,7 +225,7 @@ async function maybeDigestAndSnapshot(recs, now) {
      * channel stays for things needing attention soon. They still matter in
      * aggregate, so the digest is where they surface.
      */
-    const [quiet, balance, external] = await Promise.all([quietSummary(now), balanceLine(), externalSummary(now)]);
+    const [quiet, balance] = await Promise.all([quietSummary(now), balanceLine()]);
     try {
       await postAlert({
         title: `📊 Fleet weekly digest — ${agg.total} sites`,
@@ -267,7 +236,7 @@ async function maybeDigestAndSnapshot(recs, now) {
           `Update issues: ${agg.update_issues}\n` +
           `Custom code to migrate: ${agg.custom_code}\n` +
           `SCF active: ${agg.scf}\n` +
-          `Indexing off: ${agg.index_off}` + balance + quiet + external,
+          `Indexing off: ${agg.index_off}` + balance + quiet,
         tags: ['digest'],
       });
       digested = true;

@@ -1,7 +1,7 @@
 import { postAlert, hostOf, pretty } from '../lib/clickup.js';
 import { kvGet } from '../lib/kv.js';
 import { recordWeekly } from '../lib/buckets.js';
-import { hostingCheck } from '../lib/hosts.js';
+import { hostingCheck, ignoreReason } from '../lib/hosts.js';
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
@@ -45,6 +45,12 @@ export default async function handler(req, res) {
    * because the build depends on it, so without this they would alert forever.
    * `monitored: false` tells the plugin (3.57.0+) to stop sending.
    */
+  // Hosts on the ignore list (MONITOR_IGNORE_HOSTS, non-production names) are out of
+  // scope for activity alerts too, not just uptime: e.g. the incidental installs on
+  // VPS2, where only ifranchisegroup.com matters.
+  const ignored = ignoreReason(hostOf(site_url));
+  if (ignored) return res.status(200).json({ ok: true, logged: action, posted: false, monitored: false, reason: ignored });
+
   const hosting = hostingCheck(await kvGet('on_server_hosts').catch(() => null));
   if (hosting.isExternal(hostOf(site_url))) {
     return res.status(200).json({ ok: true, logged: action, posted: false, monitored: false, reason: 'not hosted by TFM' });
